@@ -98,7 +98,7 @@ class MemoryStore {
   // ---- Orders + Payments ----
   async listOrders() { return this.db.orders; }
   async getOrder(id) { return this.db.orders.find((o) => o.id === id) || null; }
-  async createOrder({ customerId, supplierId, lines, subtotal, deliveryFee, total, address, contactName, contactPhone, paymentMethod, payment }) {
+  async createOrder({ customerId, supplierId, lines, subtotal, discount = 0, couponCode = null, deliveryType = 'STANDARD', scheduledDate = null, deliveryFee, total, address, contactName, contactPhone, paymentMethod, payment }) {
     // Stock dobara check + kam karo (route ne pehle bhi check kiya hota hai).
     for (const l of lines) {
       const p = this.db.products.find((x) => x.id === l.productId);
@@ -110,7 +110,7 @@ class MemoryStore {
     const order = {
       id: this.nextId('ord'), customerId, supplierId,
       items: lines.map(({ supplierId: _s, ...rest }) => rest),
-      subtotal, deliveryFee, total, status: 'PLACED',
+      subtotal, discount, couponCode, deliveryType, scheduledDate, deliveryFee, total, status: 'PLACED',
       address, contactName, contactPhone, paymentMethod,
       createdAt: now, timeline: [{ status: 'PLACED', at: now }],
     };
@@ -160,6 +160,29 @@ class MemoryStore {
     if (!q) return null;
     Object.assign(q, data);
     return q;
+  }
+
+  // ---- Expert services + bookings ----
+  async listServices() { return this.db.services; }
+  async getService(id) { return this.db.services.find((x) => x.id === id || x.slug === id) || null; }
+  async listServiceBookings() { return this.db.serviceBookings; }
+  async createServiceBooking(data) {
+    const b = { id: this.nextId('svb'), status: 'PENDING', createdAt: new Date().toISOString(), ...data };
+    this.db.serviceBookings.unshift(b);
+    return b;
+  }
+  async updateServiceBookingStatus(id, status) {
+    const b = this.db.serviceBookings.find((x) => x.id === id);
+    if (!b) return null;
+    b.status = status;
+    return b;
+  }
+
+  // ---- Offers / Coupons ----
+  async listOffers() { return this.db.offers; }
+  async listCoupons() { return this.db.coupons; }
+  async getCoupon(code) {
+    return this.db.coupons.find((c) => c.code === String(code || '').trim().toUpperCase() && c.active) || null;
   }
 
   // ---- Banners / Settings ----

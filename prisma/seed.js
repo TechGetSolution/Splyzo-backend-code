@@ -47,6 +47,10 @@ async function main() {
     await prisma.payment.upsert({ where: { id: pay.id }, update: data, create: data });
   }
   for (const b of d.banners) await prisma.banner.upsert({ where: { id: b.id }, update: b, create: b });
+  for (const sb of d.serviceBookings || []) {
+    const { createdAt, ...data } = sb;
+    await prisma.serviceBooking.upsert({ where: { id: sb.id }, update: data, create: data });
+  }
   for (const [key, value] of Object.entries(d.settings)) {
     await prisma.setting.upsert({
       where: { key }, update: { value: String(value) }, create: { key, value: String(value) },

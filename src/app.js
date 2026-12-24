@@ -27,8 +27,38 @@ const publicPayment = (p) => p && ({
 const enrichProduct = (p, categories, suppliers) => {
   const c = categories.find((x) => x.id === p.categoryId);
   const s = suppliers.find((x) => x.id === p.supplierId);
-  return { ...p, inStock: p.stock > 0, categoryName: c ? c.name : null, supplierName: s ? s.name : null };
+  // discountPrice hai to wahi effective (sale) price hai, warna normal price.
+  const effectivePrice = p.discountPrice != null && p.discountPrice < p.price ? p.discountPrice : p.price;
+  const base = p.mrp && p.mrp > effectivePrice ? p.mrp : p.price;
+  const discountPercent = base > effectivePrice ? Math.round(((base - effectivePrice) / base) * 100) : 0;
+  return {
+    ...p,
+    discountPrice: p.discountPrice ?? null,
+    deliveryMinutes: p.deliveryMinutes ?? 240,
+    isBestSeller: !!p.isBestSeller,
+    isTrending: !!p.isTrending,
+    effectivePrice, discountPercent,
+    inStock: p.stock > 0, categoryName: c ? c.name : null, supplierName: s ? s.name : null,
+  };
 };
+
+// Coupon hisaab: subtotal par discount kitna milega.
+async function evaluateCoupon(code, subtotal) {
+  const coupon = await store.getCoupon(code);
+  if (!coupon) return { valid: false, error: 'Coupon code galat hai' };
+  if (subtotal < coupon.minSubtotal) {
+    return { valid: false, coupon, error: `Ye coupon Rs ${coupon.minSubtotal}+ ke order par lagega` };
+  }
+  let discount = 0;
+  if (coupon.type === 'PERCENT') discount = Math.min(Math.round((subtotal * coupon.value) / 100), coupon.maxDiscount || Infinity);
+  if (coupon.type === 'FLAT') discount = Math.min(coupon.value, subtotal);
+  return {
+    valid: true, coupon, code: coupon.code, title: coupon.title,
+    discount, freeDelivery: !!coupon.freeDelivery,
+    finalSubtotal: subtotal - discount,
+    message: coupon.freeDelivery ? 'Free delivery lagegi' : `Rs ${discount} ka discount mila`,
+  };
+}
 async function enrichedProducts() {
   const [products, categories, suppliers] = await Promise.all([
     store.listProducts(), store.listCategories(), store.listSuppliers(),
@@ -160,11 +190,14 @@ api.get('/suppliers/:id', h(async (req, res) => {
 api.get('/products', h(async (req, res) => {
   const { categories, enriched } = await enrichedProducts();
   let list = enriched;
-  const { search, categoryId, supplierId, inStock } = req.query;
+  const { search, categoryId, supplierId, inStock, bestSeller, trending, onSale } = req.query;
   if (search) list = list.filter((p) => (p.name + ' ' + p.brand + ' ' + (p.categoryName || '')).toLowerCase().includes(String(search).toLowerCase()));
   if (categoryId) list = list.filter((p) => p.categoryId === categoryId || categories.find((c) => c.slug === categoryId)?.id === p.categoryId);
   if (supplierId) list = list.filter((p) => p.supplierId === supplierId);
   if (inStock === 'true') list = list.filter((p) => p.inStock);
+  if (bestSeller === 'true') list = list.filter((p) => p.isBestSeller);
+  if (trending === 'true') list = list.filter((p) => p.isTrending);
+  if (onSale === 'true') list = list.filter((p) => p.discountPrice != null && p.discountPrice < p.price);
   return ok(res, list);
 }));
 api.get('/products/:id', h(async (req, res) => {
@@ -177,7 +210,16 @@ api.get('/products/:id', h(async (req, res) => {
 // ---------- Orders ----------
 const FLOW = ['PLACED', 'CONFIRMED', 'PACKED', 'OUT_FOR_DELIVERY', 'DELIVERED'];
 api.post('/orders', auth, h(async (req, res) => {
-  const { items, address, contactName, contactPhone, paymentMethod = 'COD' } = req.body || {};
+  const {
+    items, address, contactName, contactPhone, paymentMethod = 'COD',
+    couponCode, deliveryType = 'STANDARD', scheduledDate,
+  } = req.body || {};
+  if (!['EXPRESS', 'STANDARD', 'SCHEDULED'].includes(deliveryType)) {
+    return fail(res, 400, 'deliveryType EXPRESS, STANDARD ya SCHEDULED hona chahiye');
+  }
+  if (deliveryType === 'SCHEDULED' && !scheduledDate) {
+    return fail(res, 400, 'SCHEDULED delivery ke liye scheduledDate do (YYYY-MM-DD)');
+  }
   if (!Array.isArray(items) || !items.length) return fail(res, 400, 'Cart khaali hai, items do');
   if (!address || !contactName || !contactPhone) return fail(res, 400, 'address, contactName, contactPhone zaroori hain');
   const products = await store.listProducts();
@@ -188,12 +230,30 @@ api.post('/orders', auth, h(async (req, res) => {
     const qty = Number(it.quantity);
     if (!qty || qty <= 0) return fail(res, 400, 'Quantity sahi do');
     if (qty > p.stock) return fail(res, 400, `${p.name} ka stock sirf ${p.stock} ${p.unit} hai`);
-    lines.push({ productId: p.id, name: p.name, price: p.price, quantity: qty, unit: p.unit, supplierId: p.supplierId });
+    const effectivePrice = p.discountPrice != null && p.discountPrice < p.price ? p.discountPrice : p.price;
+    lines.push({ productId: p.id, name: p.name, price: effectivePrice, quantity: qty, unit: p.unit, supplierId: p.supplierId });
   }
   const settings = await store.getSettings();
   const subtotal = lines.reduce((s, l) => s + l.price * l.quantity, 0);
-  const deliveryFee = subtotal >= settings.freeDeliveryAbove ? 0 : settings.deliveryFee;
-  const total = subtotal + deliveryFee;
+  // Coupon (agar diya hai to sahi hona chahiye, warna order reject).
+  let discount = 0;
+  let appliedCoupon = null;
+  let couponFreeDelivery = false;
+  if (couponCode) {
+    const result = await evaluateCoupon(couponCode, subtotal);
+    if (!result.valid) return fail(res, 400, result.error);
+    discount = result.discount;
+    appliedCoupon = result.code;
+    couponFreeDelivery = result.freeDelivery;
+  }
+  // Delivery charge: EXPRESS (30 min) hamesha charge, STANDARD/SCHEDULED
+  // bade order par free. No minimum quantity - chhota order bhi chalega.
+  let deliveryFee;
+  if (deliveryType === 'EXPRESS') deliveryFee = settings.expressDeliveryFee ?? 299;
+  else if (deliveryType === 'SCHEDULED') deliveryFee = subtotal >= settings.freeDeliveryAbove ? 0 : (settings.scheduledDeliveryFee ?? 99);
+  else deliveryFee = subtotal >= settings.freeDeliveryAbove ? 0 : settings.deliveryFee;
+  if (couponFreeDelivery) deliveryFee = 0;
+  const total = subtotal - discount + deliveryFee;
 
   // Payment: COD = delivery par. ONLINE + Razorpay keys = Razorpay order,
   // payment PENDING rahega jab tak verify/webhook na ho. ONLINE bina keys =
@@ -221,7 +281,9 @@ api.post('/orders', auth, h(async (req, res) => {
 
   const { order, payment: pay } = await store.createOrder({
     customerId: req.user.id, supplierId: lines[0].supplierId, lines,
-    subtotal, deliveryFee, total, address, contactName, contactPhone, paymentMethod,
+    subtotal, discount, couponCode: appliedCoupon, deliveryType,
+    scheduledDate: deliveryType === 'SCHEDULED' ? scheduledDate : null,
+    deliveryFee, total, address, contactName, contactPhone, paymentMethod,
     payment: payInfo,
   });
   return ok(res, { ...order, payment: publicPayment(pay), ...(checkout ? { checkout } : {}) }, 201);
@@ -314,6 +376,52 @@ api.post('/payments/razorpay/webhook', h(async (req, res) => {
   return ok(res, { received: true });
 }));
 
+
+// ---------- Expert Services (professional booking) ----------
+api.get('/services', h(async (req, res) => ok(res, await store.listServices())));
+api.post('/services/bookings', auth, requireRole('customer'), h(async (req, res) => {
+  const { serviceId, address, contactName, contactPhone, preferredDate, preferredTime, note } = req.body || {};
+  if (!serviceId) return fail(res, 400, 'serviceId zaroori hai');
+  if (!address || !contactName || !contactPhone) return fail(res, 400, 'address, contactName, contactPhone zaroori hain');
+  const service = await store.getService(serviceId);
+  if (!service) return fail(res, 404, 'Service nahi mili');
+  const booking = await store.createServiceBooking({
+    customerId: req.user.id, serviceId: service.id, serviceName: service.name,
+    charge: service.baseCharge, address, contactName, contactPhone,
+    preferredDate: preferredDate || null, preferredTime: preferredTime || null, note: note || '',
+  });
+  return ok(res, booking, 201);
+}));
+api.get('/services/bookings', auth, h(async (req, res) => {
+  if (req.user.role === 'supplier') return fail(res, 403, 'Service bookings sirf customer/admin dekh sakta hai');
+  let list = await store.listServiceBookings();
+  if (req.user.role === 'customer') list = list.filter((b) => b.customerId === req.user.id);
+  return ok(res, list);
+}));
+api.patch('/services/bookings/:id/status', auth, requireRole('admin'), h(async (req, res) => {
+  const { status } = req.body || {};
+  if (!['PENDING', 'CONFIRMED', 'COMPLETED', 'CANCELLED'].includes(status)) {
+    return fail(res, 400, 'Status PENDING, CONFIRMED, COMPLETED ya CANCELLED hona chahiye');
+  }
+  const updated = await store.updateServiceBookingStatus(req.params.id, status);
+  return updated ? ok(res, updated) : fail(res, 404, 'Booking nahi mili');
+}));
+
+// ---------- Offers / Coupons ----------
+api.get('/offers', h(async (req, res) => {
+  const [offers, coupons] = await Promise.all([store.listOffers(), store.listCoupons()]);
+  return ok(res, { offers: offers.filter((o) => o.active), coupons: coupons.filter((c) => c.active) });
+}));
+api.post('/coupons/validate', h(async (req, res) => {
+  const { code, subtotal } = req.body || {};
+  if (!code) return fail(res, 400, 'Coupon code do');
+  const amount = Number(subtotal);
+  if (!Number.isFinite(amount) || amount < 0) return fail(res, 400, 'Sahi subtotal do');
+  const result = await evaluateCoupon(code, amount);
+  const { coupon, ...rest } = result;
+  return ok(res, { ...rest, subtotal: amount });
+}));
+
 // ---------- Bulk Quotes ----------
 api.post('/quotes', auth, h(async (req, res) => {
   const { supplierId, material, quantity, unit = 'bag', note, deliveryAddress } = req.body || {};
@@ -364,11 +472,15 @@ api.get('/supplier/dashboard', auth, requireRole('supplier', 'admin'), h(async (
   });
 }));
 api.post('/supplier/products', auth, requireRole('supplier', 'admin'), h(async (req, res) => {
-  const { name, brand = '', categoryId, price, mrp, unit = 'piece', stock = 0, description } = req.body || {};
+  const { name, brand = '', categoryId, price, mrp, discountPrice, deliveryMinutes, isBestSeller, isTrending, unit = 'piece', stock = 0, description } = req.body || {};
   if (!name || !categoryId || price === undefined) return fail(res, 400, 'name, categoryId, price zaroori hain');
   const p = await store.createProduct({
     name, brand, categoryId, supplierId: req.user.supplierId,
-    price: Number(price), mrp: Number(mrp || price), unit, stock: Number(stock),
+    price: Number(price), mrp: Number(mrp || price),
+    discountPrice: discountPrice === undefined || discountPrice === null ? null : Number(discountPrice),
+    deliveryMinutes: deliveryMinutes === undefined ? 240 : Number(deliveryMinutes),
+    isBestSeller: !!isBestSeller, isTrending: !!isTrending,
+    unit, stock: Number(stock),
     rating: 0, imageUrl: null, description: description || '',
   });
   const [categories, suppliers] = await Promise.all([store.listCategories(), store.listSuppliers()]);
@@ -380,7 +492,9 @@ api.patch('/supplier/products/:id', auth, requireRole('supplier', 'admin'), h(as
   if (req.user.role === 'supplier' && p.supplierId !== req.user.supplierId) return fail(res, 403, 'Ye product tumhara nahi hai');
   const patch = {};
   ['name', 'brand', 'categoryId', 'unit', 'description'].forEach((k) => { if (req.body[k] !== undefined) patch[k] = req.body[k]; });
-  ['price', 'mrp', 'stock'].forEach((k) => { if (req.body[k] !== undefined) patch[k] = Number(req.body[k]); });
+  ['price', 'mrp', 'stock', 'deliveryMinutes'].forEach((k) => { if (req.body[k] !== undefined) patch[k] = Number(req.body[k]); });
+  if (req.body.discountPrice !== undefined) patch.discountPrice = req.body.discountPrice === null ? null : Number(req.body.discountPrice);
+  ['isBestSeller', 'isTrending'].forEach((k) => { if (req.body[k] !== undefined) patch[k] = !!req.body[k]; });
   const updated = await store.updateProduct(p.id, patch);
   const [categories, suppliers] = await Promise.all([store.listCategories(), store.listSuppliers()]);
   return ok(res, enrichProduct(updated, categories, suppliers));

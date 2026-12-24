@@ -55,6 +55,7 @@ model User {
   orders     Order[]
   quotes     Quote[]
   payments   Payment[]
+  serviceBookings ServiceBooking[]
   createdAt  DateTime  @default(now())
   updatedAt  DateTime  @updatedAt
 
@@ -102,6 +103,10 @@ model Product {
   imageUrl    String?
   price       Float
   mrp         Float?
+  discountPrice Float? // sale rate, agar hai to order mein yahi lagega
+  deliveryMinutes Int @default(240) // delivery time badge (30 = express)
+  isBestSeller Boolean @default(false)
+  isTrending   Boolean @default(false)
   unit        String   @default("piece")
   stock       Float    @default(0) // ton/kg jaise unit mein fractional stock bhi ho sakta hai
   rating      Float    @default(0)
@@ -123,6 +128,10 @@ model Order {
   items         OrderItem[]
   payment       Payment?
   subtotal      Float
+  discount      Float       @default(0)
+  couponCode    String?
+  deliveryType  String      @default("STANDARD") // EXPRESS | STANDARD | SCHEDULED
+  scheduledDate String? // SCHEDULED delivery ki date (YYYY-MM-DD)
   deliveryFee   Float       @default(0)
   total         Float
   status        OrderStatus @default(PLACED)
@@ -204,4 +213,31 @@ model OtpChallenge {
   createdAt DateTime @default(now())
 
   @@unique([phone, role])
+}
+
+enum ServiceBookingStatus {
+  PENDING
+  CONFIRMED
+  COMPLETED
+  CANCELLED
+}
+
+// Expert service booking (plumber, electrician, painter, mason, carpenter,
+// tile mistri). Services ki list seedData se aati hai, booking DB mein save hoti hai.
+model ServiceBooking {
+  id            String               @id @default(cuid())
+  customerId    String
+  customer      User                 @relation(fields: [customerId], references: [id])
+  serviceId     String
+  serviceName   String
+  charge        Float                @default(0)
+  address       String
+  contactName   String
+  contactPhone  String
+  preferredDate String?
+  preferredTime String?
+  note          String?
+  status        ServiceBookingStatus @default(PENDING)
+  createdAt     DateTime             @default(now())
+  updatedAt     DateTime             @updatedAt
 }

@@ -57,7 +57,7 @@ async function call(method, path, body, token, headers) {
   check('me', r.status === 200 && r.j.data.role === 'customer', r.j);
 
   r = await call('GET', '/api/v1/categories');
-  check('categories 8', r.status === 200 && r.j.data.length === 8, r.j && r.j.data.length);
+  check('categories 14+', r.status === 200 && r.j.data.length >= 14, r.j && r.j.data.length);
   r = await call('GET', '/api/v1/suppliers');
   check('suppliers approved only', r.status === 200 && r.j.data.length === 4 && r.j.data.every(s => s.status === 'APPROVED'), r.j && r.j.data.map(s => s.id));
   r = await call('GET', '/api/v1/products?search=cement');
@@ -99,6 +99,61 @@ async function call(method, path, body, token, headers) {
   r = await call('POST', '/api/v1/orders', { items: [{ productId: 'prod-bricks-red', quantity: 1000 }], address: 'x', contactName: 'Demo', contactPhone: '9876543210', paymentMethod: 'ONLINE' }, cust);
   check('order ONLINE (demo=PAID / razorpay=PENDING)', r.status === 201 && r.j.data.payment && ['PAID', 'PENDING'].includes(r.j.data.payment.status), r.j && r.j.data.payment);
   console.log('  online payment:', JSON.stringify(r.j.data.payment));
+
+
+  // ---- naye features: catalog flags, services, offers/coupon, delivery type ----
+  r = await call('GET', '/api/v1/products?bestSeller=true');
+  check('products bestSeller filter', r.status === 200 && r.j.data.length >= 1 && r.j.data.every(p => p.isBestSeller), r.j && r.j.data.length);
+  r = await call('GET', '/api/v1/products?trending=true');
+  check('products trending filter', r.status === 200 && r.j.data.length >= 1 && r.j.data.every(p => p.isTrending), r.j && r.j.data.length);
+  r = await call('GET', '/api/v1/products?onSale=true');
+  check('products onSale discountPrice', r.status === 200 && r.j.data.length >= 1 && r.j.data.every(p => p.discountPrice && p.effectivePrice === p.discountPrice && p.discountPercent > 0), r.j && r.j.data.slice(0, 1));
+  r = await call('GET', '/api/v1/products/prod-ceiling-light');
+  check('out of stock product', r.status === 200 && r.j.data.stock === 0 && r.j.data.inStock === false, r.j);
+  r = await call('GET', '/api/v1/products/prod-cement-ultratech');
+  check('product deliveryMinutes badge', r.j.data.deliveryMinutes === 30 && r.j.data.effectivePrice === 385, r.j.data);
+
+  r = await call('GET', '/api/v1/services');
+  check('services list 6', r.status === 200 && r.j.data.length === 6 && r.j.data.some(x => x.slug === 'plumber' && x.baseCharge > 0), r.j && r.j.data.map(x => x.slug));
+  r = await call('POST', '/api/v1/services/bookings', { serviceId: 'svc-electrician', address: 'House 21, Lal Bazar', contactName: 'Demo Customer', contactPhone: '9876543210', preferredDate: '2026-12-26', preferredTime: '11:00 AM', note: 'Fan lagana hai' }, cust);
+  check('service booking created', r.status === 201 && r.j.data.status === 'PENDING' && r.j.data.serviceName === 'Electrician' && r.j.data.charge > 0, r.j);
+  const bookingId = r.j.data.id;
+  r = await call('GET', '/api/v1/services/bookings', undefined, cust);
+  check('my service bookings', r.status === 200 && r.j.data.some(b => b.id === bookingId), r.j && r.j.data.map(b => b.id));
+  r = await call('POST', '/api/v1/services/bookings', { serviceId: 'svc-nahi-hai', address: 'x', contactName: 'x', contactPhone: '9876543210' }, cust);
+  check('service booking bad service rejected', r.status === 404, r.j);
+
+  r = await call('GET', '/api/v1/offers');
+  check('offers + coupons', r.status === 200 && r.j.data.offers.length >= 3 && r.j.data.coupons.some(c => c.code === 'SPL10'), r.j && r.j.data);
+  r = await call('POST', '/api/v1/coupons/validate', { code: 'SPL10', subtotal: 1155 });
+  check('coupon SPL10 valid', r.status === 200 && r.j.data.valid === true && r.j.data.discount === 116 && r.j.data.finalSubtotal === 1039, r.j);
+  r = await call('POST', '/api/v1/coupons/validate', { code: 'GALATCODE', subtotal: 1155 });
+  check('coupon invalid', r.status === 200 && r.j.data.valid === false, r.j);
+  r = await call('POST', '/api/v1/coupons/validate', { code: 'SPL10', subtotal: 100 });
+  check('coupon below min subtotal', r.status === 200 && r.j.data.valid === false, r.j);
+
+  // coupon + standard delivery: 3 bag cement = 1155, discount 116, delivery 199
+  r = await call('POST', '/api/v1/orders', { items: [{ productId: 'prod-cement-ultratech', quantity: 3 }], address: 'House 21, Lal Bazar', contactName: 'Demo Customer', contactPhone: '9876543210', paymentMethod: 'COD', couponCode: 'SPL10', deliveryType: 'STANDARD' }, cust);
+  check('order with coupon', r.status === 201 && r.j.data.subtotal === 1155 && r.j.data.discount === 116 && r.j.data.couponCode === 'SPL10' && r.j.data.deliveryFee === 199 && r.j.data.total === 1238, r.j);
+  // express delivery: 1 bag = 385, express fee 299, koi minimum quantity nahi
+  r = await call('POST', '/api/v1/orders', { items: [{ productId: 'prod-cement-ultratech', quantity: 1 }], address: 'House 21, Lal Bazar', contactName: 'Demo Customer', contactPhone: '9876543210', paymentMethod: 'COD', deliveryType: 'EXPRESS' }, cust);
+  check('order express delivery', r.status === 201 && r.j.data.deliveryType === 'EXPRESS' && r.j.data.deliveryFee === 299 && r.j.data.total === 684, r.j);
+  // scheduled + free delivery coupon
+  r = await call('POST', '/api/v1/orders', { items: [{ productId: 'prod-bricks-red', quantity: 100 }], address: 'x', contactName: 'Demo', contactPhone: '9876543210', paymentMethod: 'COD', couponCode: 'FREEDEL', deliveryType: 'SCHEDULED', scheduledDate: '2026-12-27' }, cust);
+  check('order scheduled + FREEDEL', r.status === 201 && r.j.data.deliveryType === 'SCHEDULED' && r.j.data.scheduledDate === '2026-12-27' && r.j.data.deliveryFee === 0 && r.j.data.total === 900, r.j);
+  r = await call('POST', '/api/v1/orders', { items: [{ productId: 'prod-cement-ultratech', quantity: 1 }], address: 'x', contactName: 'x', contactPhone: '9876543210', couponCode: 'GALATCODE' }, cust);
+  check('order bad coupon rejected', r.status === 400, r.j);
+  r = await call('POST', '/api/v1/orders', { items: [{ productId: 'prod-cement-ultratech', quantity: 1 }], address: 'x', contactName: 'x', contactPhone: '9876543210', deliveryType: 'SCHEDULED' }, cust);
+  check('order scheduled without date rejected', r.status === 400, r.j);
+  // discountPrice wala product order mein sale rate lagega (LED bulb 399)
+  r = await call('POST', '/api/v1/orders', { items: [{ productId: 'prod-led-bulb', quantity: 2 }], address: 'x', contactName: 'Demo', contactPhone: '9876543210', paymentMethod: 'COD' }, cust);
+  check('order uses discountPrice', r.status === 201 && r.j.data.subtotal === 798 && r.j.data.items[0].price === 399, r.j);
+
+  // admin saari service bookings dekh sakta hai + status badal sakta hai
+  r = await call('GET', '/api/v1/services/bookings', undefined, adm);
+  check('admin all service bookings', r.status === 200 && r.j.data.length >= 2 && r.j.data.some(b => b.id === bookingId), r.j && r.j.data.length);
+  r = await call('PATCH', `/api/v1/services/bookings/${bookingId}/status`, { status: 'CONFIRMED' }, adm);
+  check('admin confirms booking', r.status === 200 && r.j.data.status === 'CONFIRMED', r.j);
 
   console.log(`\nRESULT: ${pass} pass, ${fail} fail`);
   if (server) server.kill();

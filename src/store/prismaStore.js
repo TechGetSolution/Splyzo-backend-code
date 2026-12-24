@@ -7,6 +7,7 @@
 // Chalane ke liye: DATABASE_URL .env mein, phir
 //   npx prisma generate && npx prisma db push && npm run seed
 const { httpError } = require('../providers/sms');
+const { seed } = require('../seedData');
 
 const iso = (d) => (d instanceof Date ? d.toISOString() : d || null);
 // PostgreSQL mein timeline Json column hai. Sirf SQLite test schema mein
@@ -41,6 +42,8 @@ function mapProduct(p) {
   return p && {
     id: p.id, name: p.name, brand: p.brand || '', description: p.description || '',
     imageUrl: p.imageUrl || null, price: p.price, mrp: p.mrp, unit: p.unit,
+    discountPrice: p.discountPrice ?? null, deliveryMinutes: p.deliveryMinutes ?? 240,
+    isBestSeller: !!p.isBestSeller, isTrending: !!p.isTrending,
     stock: p.stock, rating: p.rating, categoryId: p.categoryId, supplierId: p.supplierId,
     createdAt: iso(p.createdAt),
   };
@@ -56,7 +59,9 @@ function mapOrder(o) {
     items: (o.items || []).map((i) => ({
       productId: i.productId, name: i.name, price: i.price, quantity: i.quantity, unit: i.unit,
     })),
-    subtotal: o.subtotal, deliveryFee: o.deliveryFee, total: o.total, status: o.status,
+    subtotal: o.subtotal, discount: o.discount ?? 0, couponCode: o.couponCode || null,
+    deliveryType: o.deliveryType || 'STANDARD', scheduledDate: o.scheduledDate || null,
+    deliveryFee: o.deliveryFee, total: o.total, status: o.status,
     address: o.address, contactName: o.contactName, contactPhone: o.contactPhone,
     paymentMethod: o.paymentMethod, createdAt: iso(o.createdAt), timeline,
   };
@@ -78,8 +83,17 @@ function mapQuote(q) {
   };
 }
 
+function mapServiceBooking(b) {
+  return b && {
+    id: b.id, customerId: b.customerId, serviceId: b.serviceId, serviceName: b.serviceName,
+    charge: b.charge, address: b.address, contactName: b.contactName, contactPhone: b.contactPhone,
+    preferredDate: b.preferredDate || null, preferredTime: b.preferredTime || null,
+    note: b.note || '', status: b.status, createdAt: iso(b.createdAt),
+  };
+}
+
 const DEFAULT_SETTINGS = {
-  appName: 'Splyzo', deliveryFee: 199, freeDeliveryAbove: 5000,
+  appName: 'Splyzo', deliveryFee: 199, expressDeliveryFee: 299, scheduledDeliveryFee: 99, freeDeliveryAbove: 5000,
   supportPhone: '1800-000-0000', supportEmail: 'support@splyzo.example',
 };
 
@@ -207,7 +221,7 @@ class PrismaStore {
   async getOrder(id) {
     return mapOrder(await this.prisma.order.findUnique({ where: { id }, include: { items: true } }));
   }
-  async createOrder({ customerId, supplierId, lines, subtotal, deliveryFee, total, address, contactName, contactPhone, paymentMethod, payment }) {
+  async createOrder({ customerId, supplierId, lines, subtotal, discount = 0, couponCode = null, deliveryType = 'STANDARD', scheduledDate = null, deliveryFee, total, address, contactName, contactPhone, paymentMethod, payment }) {
     const now = new Date().toISOString();
     // Ek hi transaction: stock check + kam, order, items, payment.
     // Beech mein kuch fail ho to sab rollback — aadha order nahi banta.
@@ -220,7 +234,7 @@ class PrismaStore {
       }
       return tx.order.create({
         data: {
-          customerId, supplierId, subtotal, deliveryFee, total, status: 'PLACED',
+          customerId, supplierId, subtotal, discount, couponCode, deliveryType, scheduledDate, deliveryFee, total, status: 'PLACED',
           address, contactName, contactPhone, paymentMethod,
           timeline: timelineValue([{ status: 'PLACED', at: now }]),
           items: {
@@ -296,6 +310,34 @@ class PrismaStore {
     }
   }
 
+  // ---- Expert services + bookings ----
+  // Services/offers/coupons ki catalog seedData se aati hai (dono mode mein ek jaisi),
+  // bookings asal DB mein save hoti hain.
+  async listServices() { return seed().services; }
+  async getService(id) { return seed().services.find((x) => x.id === id || x.slug === id) || null; }
+  async listServiceBookings() {
+    const rows = await this.prisma.serviceBooking.findMany({ orderBy: { createdAt: 'desc' } });
+    return rows.map(mapServiceBooking);
+  }
+  async createServiceBooking(data) {
+    return mapServiceBooking(await this.prisma.serviceBooking.create({ data }));
+  }
+  async updateServiceBookingStatus(id, status) {
+    try {
+      return mapServiceBooking(await this.prisma.serviceBooking.update({ where: { id }, data: { status } }));
+    } catch (e) {
+      if (e.code === 'P2025') return null;
+      throw e;
+    }
+  }
+
+  // ---- Offers / Coupons ----
+  async listOffers() { return seed().offers; }
+  async listCoupons() { return seed().coupons; }
+  async getCoupon(code) {
+    return seed().coupons.find((c) => c.code === String(code || '').trim().toUpperCase() && c.active) || null;
+  }
+
   // ---- Banners / Settings ----
   async listBanners() {
     const rows = await this.prisma.banner.findMany();
@@ -305,7 +347,7 @@ class PrismaStore {
     const rows = await this.prisma.setting.findMany();
     const out = { ...DEFAULT_SETTINGS };
     for (const r of rows) {
-      out[r.key] = ['deliveryFee', 'freeDeliveryAbove'].includes(r.key) ? Number(r.value) : r.value;
+      out[r.key] = ['deliveryFee', 'expressDeliveryFee', 'scheduledDeliveryFee', 'freeDeliveryAbove'].includes(r.key) ? Number(r.value) : r.value;
     }
     return out;
   }

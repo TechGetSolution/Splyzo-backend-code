@@ -17,7 +17,7 @@ npm install
 cp .env.example .env   # DB_MODE=memory rakho
 npm start              # http://localhost:4000
 curl http://localhost:4000/health
-npm test               # smoke test: health/auth/products/order/supplier/admin
+npm test               # smoke test: health/auth/products/order/supplier/admin/services/coupon
 ```
 Demo mode mein data RAM mein rehta hai — server restart par seed data wapas aa jata hai. Testing/demo ke liye perfect hai.
 
@@ -90,14 +90,20 @@ COD pehle jaisa hi hai: payment PENDING, order DELIVERED hone par PAID.
 | GET | `/categories` | public |
 | GET | `/suppliers?search=&openNow=&topRated=&category=` | public |
 | GET | `/suppliers/:id` (products ke saath) | public |
-| GET | `/products?search=&categoryId=&supplierId=&inStock=` | public |
+| GET | `/products?search=&categoryId=&supplierId=&inStock=&bestSeller=&trending=&onSale=` — har product mein `discountPrice`, `effectivePrice`, `discountPercent`, `deliveryMinutes`, `isBestSeller`, `isTrending`, `inStock` | public |
 | GET | `/products/:id` | public |
-| POST | `/orders` `{items:[{productId,quantity}], address, contactName, contactPhone, paymentMethod}` → order + `payment` (+ ONLINE real mode mein `checkout`) | customer |
+| POST | `/orders` `{items:[{productId,quantity}], address, contactName, contactPhone, paymentMethod, couponCode?, deliveryType?: EXPRESS/STANDARD/SCHEDULED, scheduledDate?}` → order (`discount`, `couponCode`, `deliveryType` ke saath) + `payment` (+ ONLINE real mode mein `checkout`) | customer |
 | GET | `/orders`, `/orders/:id` (detail mein `payment` bhi) | customer=apne, supplier=shop ke, admin=sab |
 | PATCH | `/orders/:id/status` `{status}` | supplier/admin |
 | GET | `/payments/config` | public |
 | POST | `/payments/razorpay/verify` | login (order owner) |
 | POST | `/payments/razorpay/webhook` | Razorpay (signature se verify) |
+| GET | `/services` — expert services (plumber, electrician, painter, mason, carpenter, tile mistri) charges ke saath | public |
+| POST | `/services/bookings` `{serviceId, address, contactName, contactPhone, preferredDate?, preferredTime?, note?}` | customer |
+| GET | `/services/bookings` — customer ko apni, admin ko saari | customer/admin |
+| PATCH | `/services/bookings/:id/status` `{status: PENDING/CONFIRMED/COMPLETED/CANCELLED}` | admin |
+| GET | `/offers` — offers + active demo coupons | public |
+| POST | `/coupons/validate` `{code, subtotal}` → `{valid, discount, freeDelivery, finalSubtotal}` | public |
 | POST/GET | `/quotes` | login |
 | PATCH | `/quotes/:id/respond` `{price, message}` | supplier/admin |
 | GET | `/supplier/dashboard` | supplier |
@@ -108,11 +114,15 @@ COD pehle jaisa hi hai: payment PENDING, order DELIVERED hone par PAID.
 | PATCH | `/admin/settings` | admin |
 
 Order status flow: `PLACED → CONFIRMED → PACKED → OUT_FOR_DELIVERY → DELIVERED`, ya `CANCELLED`.
-Delivery fee ₹199, ₹5,000+ par free. Har response: `{success:true, data:...}` ya `{success:false, error:"..."}`.
+Delivery: STANDARD ₹199 (₹5,000+ par free), EXPRESS (30 min) ₹299, SCHEDULED ₹99 (₹5,000+ par free).
+No minimum quantity — chhota order bhi chalega. Demo coupons: `SPL10` (10% off, max ₹500, ₹999+),
+`FIRST100` (flat ₹100 off, ₹499+), `BULK5` (5% off, max ₹2,000, ₹10,000+), `FREEDEL` (free delivery, ₹299+).
+Catalog mein 19 categories aur 38 demo products hain; kuch par `discountPrice` (sale rate) hai,
+order mein wahi rate lagta hai. Har response: `{success:true, data:...}` ya `{success:false, error:"..."}`.
 
 ## Test
 ```bash
-npm test    # apna memory-mode server utha kar 20 checks chalata hai
+npm test    # apna memory-mode server utha kar 41 checks chalata hai
 # Prisma mode par wahi test:
 DB_MODE=prisma DATABASE_URL=postgresql://... npm test
 # Pehle se chalte server par:
