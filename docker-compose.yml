@@ -1,0 +1,37 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: splyzo-db
+    environment:
+      POSTGRES_USER: splyzo
+      POSTGRES_PASSWORD: splyzo
+      POSTGRES_DB: splyzo
+    ports:
+      - "5432:5432"
+    volumes:
+      - splyzo_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U splyzo"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: .
+    container_name: splyzo-api
+    environment:
+      PORT: 4000
+      NODE_ENV: development
+      DB_MODE: memory
+      DATABASE_URL: postgresql://splyzo:splyzo@db:5432/splyzo?schema=public
+      JWT_SECRET: change-me-in-production
+      OTP_DEMO_MODE: "true"
+      DEMO_OTP: "123456"
+    ports:
+      - "4000:4000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  splyzo_pgdata:

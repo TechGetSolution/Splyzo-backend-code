@@ -1,0 +1,207 @@
+// Splyzo PostgreSQL schema (Prisma)
+// Chalane ke liye: docker compose up -d db  ->  npx prisma db push  ->  npm run seed
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  customer
+  supplier
+  admin
+}
+
+enum SupplierStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum OrderStatus {
+  PLACED
+  CONFIRMED
+  PACKED
+  OUT_FOR_DELIVERY
+  DELIVERED
+  CANCELLED
+}
+
+enum QuoteStatus {
+  PENDING
+  RESPONDED
+  ACCEPTED
+  REJECTED
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  FAILED
+  REFUNDED
+}
+
+model User {
+  id         String    @id @default(cuid())
+  name       String
+  phone      String
+  role       Role      @default(customer)
+  address    String?
+  supplierId String?
+  supplier   Supplier? @relation(fields: [supplierId], references: [id])
+  orders     Order[]
+  quotes     Quote[]
+  payments   Payment[]
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  @@unique([phone, role])
+}
+
+model Category {
+  id        String    @id @default(cuid())
+  name      String
+  slug      String    @unique
+  icon      String?
+  sortOrder Int       @default(0)
+  products  Product[]
+  createdAt DateTime  @default(now())
+}
+
+model Supplier {
+  id           String         @id @default(cuid())
+  name         String
+  ownerName    String?
+  phone        String
+  area         String?
+  address      String?
+  distanceKm   Float          @default(0)
+  rating       Float          @default(0)
+  ratingCount  Int            @default(0)
+  openNow      Boolean        @default(true)
+  verified     Boolean        @default(false)
+  status       SupplierStatus @default(PENDING)
+  deliveryTime String?
+  categories   String[]       @default([])
+  users        User[]
+  products     Product[]
+  orders       Order[]
+  quotes       Quote[]
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
+}
+
+model Product {
+  id          String   @id @default(cuid())
+  name        String
+  brand       String?
+  description String?
+  imageUrl    String?
+  price       Float
+  mrp         Float?
+  unit        String   @default("piece")
+  stock       Float    @default(0) // ton/kg jaise unit mein fractional stock bhi ho sakta hai
+  rating      Float    @default(0)
+  categoryId  String
+  category    Category @relation(fields: [categoryId], references: [id])
+  supplierId  String
+  supplier    Supplier @relation(fields: [supplierId], references: [id])
+  orderItems  OrderItem[]
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+model Order {
+  id            String      @id @default(cuid())
+  customerId    String
+  customer      User        @relation(fields: [customerId], references: [id])
+  supplierId    String?
+  supplier      Supplier?   @relation(fields: [supplierId], references: [id])
+  items         OrderItem[]
+  payment       Payment?
+  subtotal      Float
+  deliveryFee   Float       @default(0)
+  total         Float
+  status        OrderStatus @default(PLACED)
+  address       String
+  contactName   String
+  contactPhone  String
+  paymentMethod String      @default("COD")
+  timeline      Json? // [{status, at}] - order track screen ke liye
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+}
+
+model OrderItem {
+  id        String  @id @default(cuid())
+  orderId   String
+  order     Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId String
+  product   Product @relation(fields: [productId], references: [id])
+  name      String
+  price     Float
+  quantity  Float
+  unit      String
+}
+
+model Quote {
+  id              String      @id @default(cuid())
+  customerId      String
+  customer        User        @relation(fields: [customerId], references: [id])
+  supplierId      String?
+  supplier        Supplier?   @relation(fields: [supplierId], references: [id])
+  material        String
+  quantity        Float
+  unit            String      @default("bag")
+  note            String?
+  deliveryAddress String?
+  status          QuoteStatus @default(PENDING)
+  supplierPrice   Float?
+  supplierMessage String?
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+}
+
+model Payment {
+  id         String        @id @default(cuid())
+  orderId    String        @unique
+  order      Order         @relation(fields: [orderId], references: [id])
+  customerId String
+  customer   User          @relation(fields: [customerId], references: [id])
+  amount     Float
+  method     String        @default("COD")
+  status     PaymentStatus @default(PENDING)
+  provider   String?
+  providerRef String? // Razorpay payment id (pay_...) jab PAID ho
+  providerOrderId String? // Razorpay order id (order_...) checkout/webhook match ke liye
+  createdAt  DateTime      @default(now())
+}
+
+model Banner {
+  id       String  @id @default(cuid())
+  title    String
+  subtitle String?
+  imageUrl String?
+  active   Boolean @default(true)
+}
+
+model Setting {
+  key   String @id
+  value String
+}
+
+// Real SMS mode ka OTP challenge. OTP plain nahi, sirf hash save hota hai.
+model OtpChallenge {
+  id        String   @id @default(cuid())
+  phone     String
+  role      Role     @default(customer)
+  codeHash  String
+  attempts  Int      @default(0)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@unique([phone, role])
+}
