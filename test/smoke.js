@@ -59,7 +59,7 @@ async function call(method, path, body, token, headers) {
   r = await call('GET', '/api/v1/categories');
   check('categories 14+', r.status === 200 && r.j.data.length >= 14, r.j && r.j.data.length);
   r = await call('GET', '/api/v1/suppliers');
-  check('suppliers approved only', r.status === 200 && r.j.data.length === 4 && r.j.data.every(s => s.status === 'APPROVED'), r.j && r.j.data.map(s => s.id));
+  check('suppliers approved only', r.status === 200 && r.j.data.length >= 8 && r.j.data.every(s => s.status === 'APPROVED'), r.j && r.j.data.map(s => s.id));
   r = await call('GET', '/api/v1/products?search=cement');
   check('products search cement', r.status === 200 && r.j.data.length >= 2 && !!r.j.data[0].categoryName && !!r.j.data[0].supplierName, r.j && r.j.data.length);
   r = await call('GET', '/api/v1/products/prod-cement-ultratech');
@@ -91,7 +91,7 @@ async function call(method, path, body, token, headers) {
   r = await call('POST', '/api/v1/auth/verify-otp', { phone: '9999999999', otp: '123456', role: 'admin' });
   const adm = r.j.data.token;
   r = await call('GET', '/api/v1/admin/stats', undefined, adm);
-  check('admin stats', r.status === 200 && r.j.data.totalSuppliers === 5 && r.j.data.totalOrders >= 4, r.j && r.j.data.totalOrders);
+  check('admin stats', r.status === 200 && r.j.data.totalSuppliers >= 9 && r.j.data.totalOrders >= 4, r.j && r.j.data.totalOrders);
   r = await call('GET', '/api/v1/admin/payments', undefined, adm);
   check('admin payments has COD pending', r.j.data.some(p => p.orderId === orderId && p.status === 'PENDING' && p.provider === 'cod'), r.j.data.slice(0, 2));
 
@@ -154,6 +154,59 @@ async function call(method, path, body, token, headers) {
   check('admin all service bookings', r.status === 200 && r.j.data.length >= 2 && r.j.data.some(b => b.id === bookingId), r.j && r.j.data.length);
   r = await call('PATCH', `/api/v1/services/bookings/${bookingId}/status`, { status: 'CONFIRMED' }, adm);
   check('admin confirms booking', r.status === 200 && r.j.data.status === 'CONFIRMED', r.j);
+
+
+  // ---- advance: nearby, compare, store status, suggestions, variants, tracking ----
+  r = await call('GET', '/api/v1/store/status');
+  check('store status', r.status === 200 && typeof r.j.data.isOpen === 'boolean' && !!r.j.data.message && r.j.data.totalSuppliers >= 8, r.j);
+  r = await call('GET', '/api/v1/suppliers/nearby?lat=28.6139&lng=77.2090&radiusKm=10');
+  check('nearby suppliers sorted by distance', r.status === 200 && r.j.data.count >= 8
+    && r.j.data.suppliers.every((x, i, a) => i === 0 || a[i - 1].distanceKm <= x.distanceKm)
+    && r.j.data.suppliers[0].distanceKm < 2 && typeof r.j.data.suppliers[0].openNow === 'boolean', r.j && r.j.data.suppliers.map(x => [x.name, x.distanceKm]));
+  r = await call('GET', '/api/v1/suppliers/nearby?lat=28.6139&lng=77.2090&radiusKm=1');
+  check('nearby radius filter', r.status === 200 && r.j.data.suppliers.every(x => x.distanceKm <= 1), r.j && r.j.data.count);
+  r = await call('GET', '/api/v1/products/prod-cement-ultratech/compare?lat=28.6139&lng=77.2090&quantity=10');
+  check('price compare cement', r.status === 200 && r.j.data.count >= 3
+    && r.j.data.results[0].isCheapest === true
+    && r.j.data.results.some(x => x.isNearest)
+    && r.j.data.results.every(x => x.total === x.itemTotal + x.deliveryCharge), r.j && r.j.data.results.map(x => [x.supplierName, x.price, x.total]));
+  r = await call('GET', '/api/v1/compare?search=copper%20wire&lat=28.6139&lng=77.2090');
+  check('compare by search', r.status === 200 && r.j.data.count >= 2, r.j && r.j.data.count);
+  r = await call('GET', '/api/v1/products');
+  check('catalog 60+ products with images+variants', r.j.data.length >= 60
+    && r.j.data.every(p => !!p.imageUrl)
+    && r.j.data.filter(p => p.variants && p.variants.length >= 2).length >= 15, r.j.data.length);
+
+  r = await call('POST', '/api/v1/suggestions', { productName: 'Test Material XYZ', category: 'Tools', quantity: '5' }, cust);
+  check('suggest product created', r.status === 201 && r.j.data.status === 'PENDING', r.j);
+  const sugId = r.j.data.id;
+  r = await call('GET', '/api/v1/suggestions', undefined, adm);
+  check('admin suggestions list', r.status === 200 && r.j.data.some(x => x.id === sugId), r.j && r.j.data.length);
+  r = await call('GET', '/api/v1/suggestions', undefined, cust);
+  check('customer cannot list suggestions', r.status === 403, r.j);
+  r = await call('POST', '/api/v1/suggestions', { category: 'Tools' }, cust);
+  check('suggest without name rejected', r.status === 400, r.j);
+
+  // variant order: 25kg cement = 210, qty 2 = 420 + delivery 199 = 619
+  r = await call('POST', '/api/v1/orders', { items: [{ productId: 'prod-cement-ultratech', variantId: 'v-25kg', quantity: 2 }], address: 'House 21, Lal Bazar', contactName: 'Demo Customer', contactPhone: '9876543210', paymentMethod: 'COD' }, cust);
+  check('order with variant price', r.status === 201 && r.j.data.subtotal === 420 && r.j.data.items[0].variantId === 'v-25kg' && r.j.data.items[0].price === 210 && r.j.data.total === 619, r.j);
+  r = await call('POST', '/api/v1/orders', { items: [{ productId: 'prod-cement-ultratech', variantId: 'v-galat', quantity: 1 }], address: 'x', contactName: 'x', contactPhone: '9876543210' }, cust);
+  check('order bad variant rejected', r.status === 400, r.j);
+
+  // tracking: seed order OUT_FOR_DELIVERY
+  r = await call('GET', '/api/v1/orders/ord-1001/tracking', undefined, cust);
+  check('tracking seed order', r.status === 200 && r.j.data.status === 'OUT_FOR_DELIVERY'
+    && !!r.j.data.currentLocation && !!r.j.data.destination
+    && r.j.data.routePoints.length === 5 && r.j.data.etaMinutes === 15
+    && r.j.data.deliveryPartner && !!r.j.data.deliveryPartner.name, r.j);
+  r = await call('PATCH', '/api/v1/orders/ord-1001/location', { latitude: 28.6155, longitude: 77.2102, etaMinutes: 8 }, sup);
+  check('supplier updates location', r.status === 200 && r.j.data.currentLat === 28.6155 && r.j.data.etaMinutes === 8, r.j);
+  r = await call('GET', '/api/v1/orders/ord-1001/tracking', undefined, cust);
+  check('tracking reflects new location', r.j.data.currentLocation.latitude === 28.6155 && r.j.data.etaMinutes === 8, r.j);
+  r = await call('PATCH', '/api/v1/orders/ord-1001/location', { latitude: 28.6, longitude: 77.2 }, cust);
+  check('customer cannot update location', r.status === 403, r.j);
+  r = await call('GET', '/api/v1/orders/ord-1002/tracking', undefined, cust);
+  check('tracking other customer order blocked', r.status === 403, r.j);
 
   console.log(`\nRESULT: ${pass} pass, ${fail} fail`);
   if (server) server.kill();

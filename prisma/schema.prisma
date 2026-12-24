@@ -67,6 +67,7 @@ model Category {
   name      String
   slug      String    @unique
   icon      String?
+  imageUrl  String?
   sortOrder Int       @default(0)
   products  Product[]
   createdAt DateTime  @default(now())
@@ -86,6 +87,12 @@ model Supplier {
   verified     Boolean        @default(false)
   status       SupplierStatus @default(PENDING)
   deliveryTime String?
+  imageUrl     String?
+  latitude     Float?
+  longitude    Float?
+  deliveryCharge Float        @default(0)
+  openTime     String         @default("08:00") // dukaan khulne ka time HH:MM
+  closeTime    String         @default("22:00") // band hone ka time HH:MM
   categories   String[]       @default([])
   users        User[]
   products     Product[]
@@ -107,6 +114,7 @@ model Product {
   deliveryMinutes Int @default(240) // delivery time badge (30 = express)
   isBestSeller Boolean @default(false)
   isTrending   Boolean @default(false)
+  variants     String? // JSON string: [{id,label,price,mrp,unit}] pack size options
   unit        String   @default("piece")
   stock       Float    @default(0) // ton/kg jaise unit mein fractional stock bhi ho sakta hai
   rating      Float    @default(0)
@@ -140,6 +148,13 @@ model Order {
   contactPhone  String
   paymentMethod String      @default("COD")
   timeline      Json? // [{status, at}] - order track screen ke liye
+  deliveryPartnerName  String?
+  deliveryPartnerPhone String?
+  currentLat    Float? // delivery ki current location (tracking map)
+  currentLng    Float?
+  destinationLat Float?
+  destinationLng Float?
+  etaMinutes    Int?
   createdAt     DateTime    @default(now())
   updatedAt     DateTime    @updatedAt
 }
@@ -154,6 +169,8 @@ model OrderItem {
   price     Float
   quantity  Float
   unit      String
+  variantId    String?
+  variantLabel String?
 }
 
 model Quote {
@@ -240,4 +257,17 @@ model ServiceBooking {
   status        ServiceBookingStatus @default(PENDING)
   createdAt     DateTime             @default(now())
   updatedAt     DateTime             @updatedAt
+}
+
+// Suggest a product: customer jo material catalog mein nahi mila wo suggest karta hai.
+model ProductSuggestion {
+  id          String   @id @default(cuid())
+  customerId  String?
+  productName String
+  category    String?
+  brand       String?
+  quantity    String?
+  note        String?
+  status      String   @default("PENDING")
+  createdAt   DateTime @default(now())
 }

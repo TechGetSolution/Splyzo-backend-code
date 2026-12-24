@@ -22,7 +22,7 @@ function mapUser(u) {
   };
 }
 function mapCategory(c) {
-  return c && { id: c.id, name: c.name, slug: c.slug, icon: c.icon, sortOrder: c.sortOrder };
+  return c && { id: c.id, name: c.name, slug: c.slug, icon: c.icon, imageUrl: c.imageUrl || null, sortOrder: c.sortOrder };
 }
 function mapSupplier(s) {
   if (!s) return null;
@@ -35,15 +35,24 @@ function mapSupplier(s) {
     id: s.id, name: s.name, ownerName: s.ownerName, phone: s.phone, area: s.area,
     address: s.address, distanceKm: s.distanceKm, rating: s.rating, ratingCount: s.ratingCount,
     openNow: s.openNow, verified: s.verified, status: s.status,
-    deliveryTime: s.deliveryTime, categories,
+    deliveryTime: s.deliveryTime, imageUrl: s.imageUrl || null,
+    latitude: s.latitude ?? null, longitude: s.longitude ?? null,
+    deliveryCharge: s.deliveryCharge ?? 0,
+    openTime: s.openTime || '08:00', closeTime: s.closeTime || '22:00',
+    categories,
   };
+}
+function parseVariants(v) {
+  if (Array.isArray(v)) return v;
+  if (typeof v === 'string' && v) { try { return JSON.parse(v); } catch (e) { return []; } }
+  return [];
 }
 function mapProduct(p) {
   return p && {
     id: p.id, name: p.name, brand: p.brand || '', description: p.description || '',
     imageUrl: p.imageUrl || null, price: p.price, mrp: p.mrp, unit: p.unit,
     discountPrice: p.discountPrice ?? null, deliveryMinutes: p.deliveryMinutes ?? 240,
-    isBestSeller: !!p.isBestSeller, isTrending: !!p.isTrending,
+    isBestSeller: !!p.isBestSeller, isTrending: !!p.isTrending, variants: parseVariants(p.variants),
     stock: p.stock, rating: p.rating, categoryId: p.categoryId, supplierId: p.supplierId,
     createdAt: iso(p.createdAt),
   };
@@ -58,12 +67,18 @@ function mapOrder(o) {
     id: o.id, customerId: o.customerId, supplierId: o.supplierId,
     items: (o.items || []).map((i) => ({
       productId: i.productId, name: i.name, price: i.price, quantity: i.quantity, unit: i.unit,
+      variantId: i.variantId || null, variantLabel: i.variantLabel || null,
     })),
     subtotal: o.subtotal, discount: o.discount ?? 0, couponCode: o.couponCode || null,
     deliveryType: o.deliveryType || 'STANDARD', scheduledDate: o.scheduledDate || null,
     deliveryFee: o.deliveryFee, total: o.total, status: o.status,
     address: o.address, contactName: o.contactName, contactPhone: o.contactPhone,
     paymentMethod: o.paymentMethod, createdAt: iso(o.createdAt), timeline,
+    deliveryPartnerName: o.deliveryPartnerName || null,
+    deliveryPartnerPhone: o.deliveryPartnerPhone || null,
+    currentLat: o.currentLat ?? null, currentLng: o.currentLng ?? null,
+    destinationLat: o.destinationLat ?? null, destinationLng: o.destinationLng ?? null,
+    etaMinutes: o.etaMinutes ?? null,
   };
 }
 function mapPayment(p) {
@@ -95,6 +110,8 @@ function mapServiceBooking(b) {
 const DEFAULT_SETTINGS = {
   appName: 'Splyzo', deliveryFee: 199, expressDeliveryFee: 299, scheduledDeliveryFee: 99, freeDeliveryAbove: 5000,
   supportPhone: '1800-000-0000', supportEmail: 'support@splyzo.example',
+  storeOpenTime: '08:00', storeCloseTime: '22:00', areaName: 'Lal Bazar',
+  areaLatitude: 28.6139, areaLongitude: 77.2090,
 };
 
 class PrismaStore {
@@ -191,10 +208,16 @@ class PrismaStore {
     return rows.map(mapProduct);
   }
   async getProduct(id) { return mapProduct(await this.prisma.product.findUnique({ where: { id } })); }
-  async createProduct(data) { return mapProduct(await this.prisma.product.create({ data })); }
+  async createProduct(data) {
+    const d = { ...data };
+    if (Array.isArray(d.variants)) d.variants = JSON.stringify(d.variants);
+    return mapProduct(await this.prisma.product.create({ data: d }));
+  }
   async updateProduct(id, data) {
+    const d = { ...data };
+    if (Array.isArray(d.variants)) d.variants = JSON.stringify(d.variants);
     try {
-      return mapProduct(await this.prisma.product.update({ where: { id }, data }));
+      return mapProduct(await this.prisma.product.update({ where: { id }, data: d }));
     } catch (e) {
       if (e.code === 'P2025') return null;
       throw e;
@@ -240,6 +263,7 @@ class PrismaStore {
           items: {
             create: lines.map((l) => ({
               productId: l.productId, name: l.name, price: l.price, quantity: l.quantity, unit: l.unit,
+              variantId: l.variantId || null, variantLabel: l.variantLabel || null,
             })),
           },
           payment: {
@@ -338,6 +362,25 @@ class PrismaStore {
     return seed().coupons.find((c) => c.code === String(code || '').trim().toUpperCase() && c.active) || null;
   }
 
+  async updateOrderLocation(id, data) {
+    try {
+      return mapOrder(await this.prisma.order.update({ where: { id }, data, include: { items: true } }));
+    } catch (e) {
+      if (e.code === 'P2025') return null;
+      throw e;
+    }
+  }
+
+  // ---- Product suggestions ----
+  async listSuggestions() {
+    const rows = await this.prisma.productSuggestion.findMany({ orderBy: { createdAt: 'desc' } });
+    return rows.map((x) => ({ ...x, createdAt: iso(x.createdAt) }));
+  }
+  async createSuggestion(data) {
+    const row = await this.prisma.productSuggestion.create({ data });
+    return { ...row, createdAt: iso(row.createdAt) };
+  }
+
   // ---- Banners / Settings ----
   async listBanners() {
     const rows = await this.prisma.banner.findMany();
@@ -347,7 +390,7 @@ class PrismaStore {
     const rows = await this.prisma.setting.findMany();
     const out = { ...DEFAULT_SETTINGS };
     for (const r of rows) {
-      out[r.key] = ['deliveryFee', 'expressDeliveryFee', 'scheduledDeliveryFee', 'freeDeliveryAbove'].includes(r.key) ? Number(r.value) : r.value;
+      out[r.key] = ['deliveryFee', 'expressDeliveryFee', 'scheduledDeliveryFee', 'freeDeliveryAbove', 'areaLatitude', 'areaLongitude'].includes(r.key) ? Number(r.value) : r.value;
     }
     return out;
   }

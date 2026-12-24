@@ -185,6 +185,22 @@ class MemoryStore {
     return this.db.coupons.find((c) => c.code === String(code || '').trim().toUpperCase() && c.active) || null;
   }
 
+  async updateOrderLocation(id, data) {
+    const o = await this.getOrder(id);
+    if (!o) return null;
+    Object.assign(o, data);
+    return o;
+  }
+
+  // ---- Product suggestions ----
+  async listSuggestions() { return this.db.suggestions || []; }
+  async createSuggestion(data) {
+    if (!this.db.suggestions) this.db.suggestions = [];
+    const sug = { id: this.nextId('sug'), status: 'PENDING', createdAt: new Date().toISOString(), ...data };
+    this.db.suggestions.unshift(sug);
+    return sug;
+  }
+
   // ---- Banners / Settings ----
   async listBanners() { return this.db.banners; }
   async getSettings() { return this.db.settings; }

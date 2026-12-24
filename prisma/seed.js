@@ -23,7 +23,8 @@ async function main() {
     await prisma.user.upsert({ where: { id: u.id }, update: data, create: data });
   }
   for (const p of d.products) {
-    const { inStock, createdAt, ...data } = p;
+    const { inStock, createdAt, ...rest } = p;
+    const data = { ...rest, variants: JSON.stringify(rest.variants || []) };
     await prisma.product.upsert({ where: { id: p.id }, update: data, create: data });
   }
   for (const o of d.orders) {
@@ -51,11 +52,15 @@ async function main() {
     const { createdAt, ...data } = sb;
     await prisma.serviceBooking.upsert({ where: { id: sb.id }, update: data, create: data });
   }
+  for (const sug of d.suggestions || []) {
+    const { createdAt, ...data } = sug;
+    await prisma.productSuggestion.upsert({ where: { id: sug.id }, update: data, create: data });
+  }
   for (const [key, value] of Object.entries(d.settings)) {
     await prisma.setting.upsert({
       where: { key }, update: { value: String(value) }, create: { key, value: String(value) },
     });
   }
-  console.log(`Seed done: ${d.categories.length} categories, ${d.suppliers.length} suppliers, ${d.products.length} products, ${d.users.length} users, ${d.orders.length} orders, ${d.quotes.length} quotes, ${d.payments.length} payments`);
+  console.log(`Seed done: ${d.categories.length} categories, ${d.suppliers.length} suppliers, ${d.products.length} products, ${d.users.length} users, ${d.orders.length} orders, ${d.quotes.length} quotes, ${d.payments.length} payments, ${(d.suggestions || []).length} suggestions`);
 }
 main().catch((e) => { console.error(e); process.exit(1); }).finally(() => prisma.$disconnect());

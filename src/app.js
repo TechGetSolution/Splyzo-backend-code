@@ -37,6 +37,8 @@ const enrichProduct = (p, categories, suppliers) => {
     deliveryMinutes: p.deliveryMinutes ?? 240,
     isBestSeller: !!p.isBestSeller,
     isTrending: !!p.isTrending,
+    variants: Array.isArray(p.variants) ? p.variants
+      : (typeof p.variants === 'string' && p.variants ? JSON.parse(p.variants) : []),
     effectivePrice, discountPercent,
     inStock: p.stock > 0, categoryName: c ? c.name : null, supplierName: s ? s.name : null,
   };
@@ -81,6 +83,55 @@ const auth = h(async (req, res, next) => {
 });
 const requireRole = (...roles) => (req, res, next) =>
   roles.includes(req.user.role) ? next() : fail(res, 403, `Ye kaam sirf ${roles.join('/')} kar sakta hai`);
+
+
+// ---- Nearby / store timing helpers ----
+function haversineKm(lat1, lng1, lat2, lng2) {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLng = ((lng2 - lng1) * Math.PI) / 180;
+  const a = Math.sin(dLat / 2) ** 2
+    + Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) * Math.sin(dLng / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+const toMinutes = (hhmm, fallback) => {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || ''));
+  return m ? Number(m[1]) * 60 + Number(m[2]) : fallback;
+};
+// Dukaan abhi khuli hai ya nahi (openTime-closeTime se). Demo openNow flag bhi respect hota hai.
+function supplierOpenNow(s, at = new Date()) {
+  const cur = at.getHours() * 60 + at.getMinutes();
+  const open = toMinutes(s.openTime, 8 * 60);
+  const close = toMinutes(s.closeTime, 22 * 60);
+  const inHours = close > open ? (cur >= open && cur < close) : (cur >= open || cur < close);
+  return inHours;
+}
+async function storeStatus() {
+  const settings = await store.getSettings();
+  const now = new Date();
+  const cur = now.getHours() * 60 + now.getMinutes();
+  const open = toMinutes(settings.storeOpenTime, 8 * 60);
+  const close = toMinutes(settings.storeCloseTime, 22 * 60);
+  const isOpen = cur >= open && cur < close;
+  const suppliers = (await store.listSuppliers()).filter((x) => x.status === 'APPROVED');
+  const openSuppliers = suppliers.filter((x) => supplierOpenNow(x, now)).length;
+  return {
+    isOpen,
+    openTime: settings.storeOpenTime || '08:00',
+    closeTime: settings.storeCloseTime || '22:00',
+    opensAt: isOpen ? null : (settings.storeOpenTime || '08:00'),
+    message: isOpen ? 'Store open hai, 30 minute delivery available hai'
+      : `Store is closed. We'll open at ${settings.storeOpenTime || '08:00'}.`,
+    deliveryAvailable: isOpen && openSuppliers > 0,
+    expressDeliveryMinutes: 30,
+    openSuppliers,
+    totalSuppliers: suppliers.length,
+    areaName: settings.areaName || 'Lal Bazar',
+    areaLatitude: settings.areaLatitude ?? null,
+    areaLongitude: settings.areaLongitude ?? null,
+    serverTime: now.toISOString(),
+  };
+}
 
 const api = express.Router();
 
@@ -168,6 +219,126 @@ api.patch('/me', auth, h(async (req, res) => {
   return ok(res, publicUser(user));
 }));
 
+
+// ---------- Store status (home banner / availability pill) ----------
+api.get('/store/status', h(async (req, res) => ok(res, await storeStatus())));
+
+// ---------- Nearby suppliers (map + list) ----------
+api.get('/suppliers/nearby', h(async (req, res) => {
+  const settings = await store.getSettings();
+  const lat = req.query.lat !== undefined ? Number(req.query.lat) : Number(settings.areaLatitude);
+  const lng = req.query.lng !== undefined ? Number(req.query.lng) : Number(settings.areaLongitude);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return fail(res, 400, 'lat aur lng sahi number do');
+  const radiusKm = req.query.radiusKm !== undefined ? Number(req.query.radiusKm) : 10;
+  const now = new Date();
+  let list = (await store.listSuppliers())
+    .filter((x) => x.status === 'APPROVED')
+    .map((x) => {
+      const distanceKm = (x.latitude != null && x.longitude != null)
+        ? Math.round(haversineKm(lat, lng, x.latitude, x.longitude) * 10) / 10
+        : x.distanceKm;
+      const openNow = supplierOpenNow(x, now);
+      return {
+        ...x, distanceKm, openNow,
+        etaMinutes: Math.max(15, Math.round(distanceKm * 12) + 10),
+        deliveryAvailable: openNow,
+      };
+    })
+    .filter((x) => x.distanceKm <= radiusKm);
+  if (req.query.openNow === 'true') list = list.filter((x) => x.openNow);
+  if (req.query.category) list = list.filter((x) => x.categories.includes(String(req.query.category)));
+  const sort = req.query.sort || 'distance';
+  if (sort === 'rating') list.sort((a, b) => b.rating - a.rating);
+  else if (sort === 'fastest') list.sort((a, b) => a.etaMinutes - b.etaMinutes);
+  else list.sort((a, b) => a.distanceKm - b.distanceKm);
+  return ok(res, {
+    center: { latitude: lat, longitude: lng },
+    radiusKm, count: list.length,
+    openCount: list.filter((x) => x.openNow).length,
+    suppliers: list,
+  });
+}));
+
+// ---------- Price compare (wahi material, alag suppliers) ----------
+async function compareHandler(req, res) {
+  const settings = await store.getSettings();
+  const lat = req.query.lat !== undefined ? Number(req.query.lat) : Number(settings.areaLatitude);
+  const lng = req.query.lng !== undefined ? Number(req.query.lng) : Number(settings.areaLongitude);
+  const quantity = Math.max(1, Number(req.query.quantity) || 1);
+  const { enriched, suppliers } = await enrichedProducts();
+  let candidates = enriched.filter((p) => p.inStock);
+  if (req.params.id) {
+    const base = enriched.find((p) => p.id === req.params.id);
+    if (!base) return fail(res, 404, 'Product nahi mila');
+    // Wahi naam/brand-category wala material dusre suppliers par bhi.
+    const key = base.name.toLowerCase().replace(/\s+/g, ' ').trim();
+    candidates = candidates.filter((p) => p.categoryId === base.categoryId
+      && (p.id === base.id || p.name.toLowerCase().replace(/\s+/g, ' ').trim() === key));
+  } else if (req.query.categoryId) {
+    candidates = candidates.filter((p) => p.categoryId === req.query.categoryId);
+  } else if (req.query.search) {
+    const q = String(req.query.search).toLowerCase();
+    candidates = candidates.filter((p) => (p.name + ' ' + p.brand).toLowerCase().includes(q));
+  } else {
+    return fail(res, 400, 'categoryId ya search do, ya /products/:id/compare use karo');
+  }
+  const now = new Date();
+  const rows = candidates.map((p) => {
+    const sup = suppliers.find((x) => x.id === p.supplierId) || {};
+    const distanceKm = (sup.latitude != null && sup.longitude != null && Number.isFinite(lat))
+      ? Math.round(haversineKm(lat, lng, sup.latitude, sup.longitude) * 10) / 10
+      : (sup.distanceKm ?? null);
+    const deliveryCharge = sup.deliveryCharge ?? 0;
+    const itemTotal = p.effectivePrice * quantity;
+    return {
+      productId: p.id, productName: p.name, brand: p.brand, unit: p.unit,
+      price: p.effectivePrice, mrp: p.mrp, discountPercent: p.discountPercent,
+      quantity, itemTotal, deliveryCharge, total: itemTotal + deliveryCharge,
+      supplierId: p.supplierId, supplierName: sup.name || p.supplierName,
+      supplierRating: sup.rating ?? null, distanceKm,
+      deliveryMinutes: p.deliveryMinutes,
+      etaMinutes: distanceKm != null ? Math.max(15, Math.round(distanceKm * 12) + 10) : p.deliveryMinutes,
+      openNow: supplierOpenNow(sup, now),
+      variants: p.variants || [],
+    };
+  }).sort((a, b) => a.total - b.total);
+  if (rows.length) {
+    rows[0].isCheapest = true;
+    const nearest = [...rows].sort((a, b) => (a.distanceKm ?? 999) - (b.distanceKm ?? 999))[0];
+    nearest.isNearest = true;
+    const fastest = [...rows].sort((a, b) => a.etaMinutes - b.etaMinutes)[0];
+    fastest.isFastest = true;
+  }
+  return ok(res, { quantity, count: rows.length, results: rows });
+}
+api.get('/products/:id/compare', h(compareHandler));
+api.get('/compare', h(compareHandler));
+
+// ---------- Suggest a product ----------
+const optionalAuth = h(async (req, res, next) => {
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Bearer ')) { req.user = null; return next(); }
+  try {
+    const payload = jwt.verify(header.slice(7), JWT_SECRET);
+    req.user = await store.getUserById(payload.sub);
+  } catch (e) { req.user = null; }
+  return next();
+});
+api.post('/suggestions', optionalAuth, h(async (req, res) => {
+  const { productName, category, brand, quantity, note } = req.body || {};
+  if (!productName || !String(productName).trim()) return fail(res, 400, 'productName zaroori hai');
+  const sug = await store.createSuggestion({
+    customerId: req.user ? req.user.id : null,
+    productName: String(productName).trim(),
+    category: category || null, brand: brand || null,
+    quantity: quantity !== undefined && quantity !== null ? String(quantity) : null,
+    note: note || null,
+  });
+  return ok(res, { ...sug, message: 'Dhanyavaad! Hamari sourcing team is product ko catalog mein laane ki koshish karegi.' }, 201);
+}));
+api.get('/suggestions', auth, requireRole('admin'), h(async (req, res) => ok(res, await store.listSuggestions())));
+api.get('/admin/suggestions', auth, requireRole('admin'), h(async (req, res) => ok(res, await store.listSuggestions())));
+
 // ---------- Categories / Suppliers / Products (public) ----------
 api.get('/categories', h(async (req, res) => ok(res, await store.listCategories())));
 
@@ -231,7 +402,24 @@ api.post('/orders', auth, h(async (req, res) => {
     if (!qty || qty <= 0) return fail(res, 400, 'Quantity sahi do');
     if (qty > p.stock) return fail(res, 400, `${p.name} ka stock sirf ${p.stock} ${p.unit} hai`);
     const effectivePrice = p.discountPrice != null && p.discountPrice < p.price ? p.discountPrice : p.price;
-    lines.push({ productId: p.id, name: p.name, price: effectivePrice, quantity: qty, unit: p.unit, supplierId: p.supplierId });
+    // Variant (pack size) chuna hai to usi ka price/unit lagega.
+    let variant = null;
+    const variants = Array.isArray(p.variants) ? p.variants
+      : (typeof p.variants === 'string' && p.variants ? JSON.parse(p.variants) : []);
+    if (it.variantId) {
+      variant = variants.find((v) => v.id === it.variantId);
+      if (!variant) return fail(res, 400, `${p.name} ka ye pack size nahi hai: ${it.variantId}`);
+    }
+    lines.push({
+      productId: p.id,
+      name: variant ? `${p.name} (${variant.label})` : p.name,
+      price: variant ? variant.price : effectivePrice,
+      quantity: qty,
+      unit: variant ? (variant.unit || p.unit) : p.unit,
+      variantId: variant ? variant.id : null,
+      variantLabel: variant ? variant.label : null,
+      supplierId: p.supplierId,
+    });
   }
   const settings = await store.getSettings();
   const subtotal = lines.reduce((s, l) => s + l.price * l.quantity, 0);
@@ -312,6 +500,77 @@ api.patch('/orders/:id/status', auth, requireRole('supplier', 'admin'), h(async 
   if (o.status === 'DELIVERED' || o.status === 'CANCELLED') return fail(res, 400, `Order pehle se ${o.status} hai, change nahi hoga`);
   if (status !== 'CANCELLED' && FLOW.indexOf(status) < FLOW.indexOf(o.status)) return fail(res, 400, 'Status peeche nahi ja sakta');
   const updated = await store.updateOrderStatus(o.id, status);
+  return ok(res, updated);
+}));
+
+
+// ---------- Order tracking (map) ----------
+api.get('/orders/:id/tracking', auth, h(async (req, res) => {
+  const o = await store.getOrder(req.params.id);
+  if (!o) return fail(res, 404, 'Order nahi mila');
+  if (req.user.role === 'customer' && o.customerId !== req.user.id) return fail(res, 403, 'Ye order tumhara nahi hai');
+  if (req.user.role === 'supplier' && o.supplierId !== req.user.supplierId) return fail(res, 403, 'Ye order tumhari shop ka nahi hai');
+  const supplier = o.supplierId ? await store.getSupplier(o.supplierId) : null;
+  const settings = await store.getSettings();
+  const destLat = o.destinationLat ?? settings.areaLatitude ?? null;
+  const destLng = o.destinationLng ?? settings.areaLongitude ?? null;
+  const supLat = supplier ? supplier.latitude : null;
+  const supLng = supplier ? supplier.longitude : null;
+  // Demo simulation: status ke hisaab se truck supplier se ghar ki taraf.
+  const progressByStatus = { PLACED: 0, CONFIRMED: 0.05, PACKED: 0.15, OUT_FOR_DELIVERY: 0.55, DELIVERED: 1, CANCELLED: 0 };
+  const progress = progressByStatus[o.status] ?? 0;
+  let curLat = o.currentLat ?? null;
+  let curLng = o.currentLng ?? null;
+  if ((curLat == null || curLng == null) && supLat != null && destLat != null) {
+    curLat = supLat + (destLat - supLat) * progress;
+    curLng = supLng + (destLng - supLng) * progress;
+  }
+  const remainingKm = (curLat != null && destLat != null)
+    ? Math.round(haversineKm(curLat, curLng, destLat, destLng) * 10) / 10 : null;
+  const etaMinutes = o.status === 'DELIVERED' ? 0
+    : (o.etaMinutes ?? (remainingKm != null ? Math.max(5, Math.round(remainingKm * 12)) : null));
+  const routePoints = [];
+  if (supLat != null && destLat != null) {
+    for (let i = 0; i <= 4; i++) {
+      routePoints.push({
+        latitude: supLat + (destLat - supLat) * (i / 4),
+        longitude: supLng + (destLng - supLng) * (i / 4),
+      });
+    }
+  }
+  return ok(res, {
+    orderId: o.id, status: o.status, timeline: o.timeline || [],
+    deliveryPartner: o.deliveryPartnerName
+      ? { name: o.deliveryPartnerName, phone: o.deliveryPartnerPhone } : null,
+    supplier: supplier ? { id: supplier.id, name: supplier.name, latitude: supLat, longitude: supLng } : null,
+    currentLocation: curLat != null ? { latitude: curLat, longitude: curLng } : null,
+    destination: destLat != null ? { latitude: destLat, longitude: destLng, address: o.address } : null,
+    routePoints, progress, remainingKm, etaMinutes,
+    message: o.status === 'DELIVERED' ? 'Order deliver ho gaya'
+      : o.status === 'OUT_FOR_DELIVERY' ? `Order raste mein hai, lagbhag ${etaMinutes} minute mein pahunchega`
+        : o.status === 'CANCELLED' ? 'Order cancel ho gaya hai'
+          : 'Order taiyaar ho raha hai',
+  });
+}));
+api.patch('/orders/:id/location', auth, requireRole('supplier', 'admin'), h(async (req, res) => {
+  const o = await store.getOrder(req.params.id);
+  if (!o) return fail(res, 404, 'Order nahi mila');
+  if (req.user.role === 'supplier' && o.supplierId !== req.user.supplierId) return fail(res, 403, 'Ye order tumhari shop ka nahi hai');
+  const { latitude, longitude, etaMinutes, deliveryPartnerName, deliveryPartnerPhone } = req.body || {};
+  const patch = {};
+  if (latitude !== undefined) {
+    if (!Number.isFinite(Number(latitude))) return fail(res, 400, 'latitude sahi number do');
+    patch.currentLat = Number(latitude);
+  }
+  if (longitude !== undefined) {
+    if (!Number.isFinite(Number(longitude))) return fail(res, 400, 'longitude sahi number do');
+    patch.currentLng = Number(longitude);
+  }
+  if (etaMinutes !== undefined) patch.etaMinutes = Math.max(0, Math.round(Number(etaMinutes)));
+  if (deliveryPartnerName !== undefined) patch.deliveryPartnerName = deliveryPartnerName;
+  if (deliveryPartnerPhone !== undefined) patch.deliveryPartnerPhone = deliveryPartnerPhone;
+  if (!Object.keys(patch).length) return fail(res, 400, 'latitude/longitude ya etaMinutes do');
+  const updated = await store.updateOrderLocation(o.id, patch);
   return ok(res, updated);
 }));
 

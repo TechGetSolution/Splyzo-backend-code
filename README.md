@@ -10,6 +10,13 @@ ko farak nahi padta data RAM se aa raha hai ya PostgreSQL se. SMS OTP aur paymen
 ke provider adapter hain (`src/providers/sms.js`, `payment.js`): keys hon to real,
 na hon to demo.
 
+## Ek command setup (sabse aasan)
+- **Windows:** `setup.bat` double-click karo
+- **Mac/Linux:** `bash setup.sh`
+
+Docker hai to PostgreSQL + seed + server, Docker nahi hai to demo mode + server.
+Subah ki testing checklist: [SUBAH_CHECK_KARO.md](SUBAH_CHECK_KARO.md)
+
 ## Turant chalao (demo mode, DB nahi chahiye)
 ```bash
 cd backend
@@ -89,7 +96,14 @@ COD pehle jaisa hi hai: payment PENDING, order DELIVERED hone par PAID.
 | GET/PATCH | `/me` | login |
 | GET | `/categories` | public |
 | GET | `/suppliers?search=&openNow=&topRated=&category=` | public |
+| GET | `/suppliers/nearby?lat=&lng=&radiusKm=&openNow=&category=&sort=distance/rating/fastest` — distance hisaab karke sorted, open/closed time se, ETA ke saath | public |
 | GET | `/suppliers/:id` (products ke saath) | public |
+| GET | `/store/status` — store open/closed, khulne ka time, delivery available, kitni dukaanen khuli | public |
+| GET | `/products/:id/compare?lat=&lng=&quantity=` ya `/compare?categoryId=/search=` — alag suppliers ke price/delivery/total, `isCheapest`/`isNearest`/`isFastest` mark | public |
+| POST | `/suggestions` `{productName, category?, brand?, quantity?, note?}` — suggest a product | public/login |
+| GET | `/suggestions` (aur `/admin/suggestions`) | admin |
+| GET | `/orders/:id/tracking` — status, delivery partner, current location, route points, ETA | owner/supplier/admin |
+| PATCH | `/orders/:id/location` `{latitude, longitude, etaMinutes?, deliveryPartnerName?}` | supplier/admin |
 | GET | `/products?search=&categoryId=&supplierId=&inStock=&bestSeller=&trending=&onSale=` — har product mein `discountPrice`, `effectivePrice`, `discountPercent`, `deliveryMinutes`, `isBestSeller`, `isTrending`, `inStock` | public |
 | GET | `/products/:id` | public |
 | POST | `/orders` `{items:[{productId,quantity}], address, contactName, contactPhone, paymentMethod, couponCode?, deliveryType?: EXPRESS/STANDARD/SCHEDULED, scheduledDate?}` → order (`discount`, `couponCode`, `deliveryType` ke saath) + `payment` (+ ONLINE real mode mein `checkout`) | customer |
@@ -117,12 +131,12 @@ Order status flow: `PLACED → CONFIRMED → PACKED → OUT_FOR_DELIVERY → DEL
 Delivery: STANDARD ₹199 (₹5,000+ par free), EXPRESS (30 min) ₹299, SCHEDULED ₹99 (₹5,000+ par free).
 No minimum quantity — chhota order bhi chalega. Demo coupons: `SPL10` (10% off, max ₹500, ₹999+),
 `FIRST100` (flat ₹100 off, ₹499+), `BULK5` (5% off, max ₹2,000, ₹10,000+), `FREEDEL` (free delivery, ₹299+).
-Catalog mein 19 categories aur 38 demo products hain; kuch par `discountPrice` (sale rate) hai,
+Catalog mein 19 categories, 9 suppliers (8 approved) aur 65 demo products hain (real photo, brand, pack-size `variants` ke saath — order mein `variantId` bhejne par variant ka price lagta hai); kuch par `discountPrice` (sale rate) hai,
 order mein wahi rate lagta hai. Har response: `{success:true, data:...}` ya `{success:false, error:"..."}`.
 
 ## Test
 ```bash
-npm test    # apna memory-mode server utha kar 41 checks chalata hai
+npm test    # apna memory-mode server utha kar 58 checks chalata hai
 # Prisma mode par wahi test:
 DB_MODE=prisma DATABASE_URL=postgresql://... npm test
 # Pehle se chalte server par:

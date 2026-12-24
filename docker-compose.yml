@@ -22,7 +22,7 @@ services:
     environment:
       PORT: 4000
       NODE_ENV: development
-      DB_MODE: memory
+      DB_MODE: prisma
       DATABASE_URL: postgresql://splyzo:splyzo@db:5432/splyzo?schema=public
       JWT_SECRET: change-me-in-production
       OTP_DEMO_MODE: "true"
